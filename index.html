@@ -1,0 +1,488 @@
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>API Log to cURL</title>
+
+<style>
+* { box-sizing: border-box; }
+
+body {
+    margin: 0;
+    padding: 30px;
+    background: #f4f5f8;
+    font-family: Arial, sans-serif;
+    color: #222;
+}
+
+.container {
+    max-width: 1100px;
+    margin: auto;
+}
+
+h2 { margin-bottom: 6px; }
+p { color: #777; }
+
+textarea {
+    width: 100%;
+    height: 300px;
+    padding: 15px;
+    border: 1px solid #ddd;
+    border-radius: 8px;
+    font-family: monospace;
+    font-size: 13px;
+    resize: vertical;
+    outline: none;
+}
+
+textarea:focus { border-color: #555; }
+
+button {
+    padding: 10px 18px;
+    border: none;
+    border-radius: 6px;
+    cursor: pointer;
+    background: #222;
+    color: white;
+    margin: 10px 5px 10px 0;
+}
+
+.secondary {
+    background: #e5e5e5;
+    color: #222;
+}
+
+.result {
+    background: white;
+    padding: 16px;
+    border: 1px solid #ddd;
+    border-radius: 8px;
+    margin-top: 15px;
+}
+
+.result-title {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    margin-bottom: 12px;
+    font-weight: bold;
+}
+
+pre {
+    white-space: pre-wrap;
+    word-break: break-word;
+    font-size: 13px;
+    font-family: monospace;
+    line-height: 1.6;
+    margin: 0;
+}
+
+.empty {
+    padding: 25px;
+    text-align: center;
+    color: #999;
+    background: white;
+    border: 1px dashed #ccc;
+    border-radius: 8px;
+}
+
+.status {
+    color: #777;
+    font-size: 13px;
+    margin: 15px 0;
+}
+
+</style>
+</head>
+
+<body>
+
+<div class="container">
+
+    <h2>⚡ API Log → cURL Extractor</h2>
+    <p>Paste Flutter, Dio, API debug logs or raw cURL commands.</p>
+
+    <textarea id="rawInput"
+        placeholder="Paste your raw API logs here..."></textarea>
+
+    <div>
+        <button onclick="extractCurl()">Extract cURL</button>
+        <button class="secondary" onclick="clearAll()">Clear</button>
+    </div>
+
+    <div class="result-title">
+        <h3>Extracted Requests</h3>
+        <button onclick="copyAll()">Copy All</button>
+    </div>
+
+    <div id="status" class="status"></div>
+    <div id="results">
+        <div class="empty">No requests extracted yet.</div>
+    </div>
+
+</div>
+
+<script>
+
+let extractedCommands = [];
+
+// Remove Flutter console prefix.
+function cleanLine(line) {
+    return line
+        .replace(/^\s*(?:I|D|E|W|V)\/[^\s]+\s*\([^)]*\):\s?/, "")
+        .replace(/^\s*\d{4}-\d{2}-\d{2}[^:]*:\s?/, "")
+        .trim();
+}
+
+// Escape values for shell-safe single quoted strings.
+function shellQuote(value) {
+    return "'" + String(value).replace(/'/g, "'\\''") + "'";
+}
+
+// Parse Dio Logger output.
+function parseDioLogs(raw) {
+
+    const lines = raw.split(/\r?\n/).map(cleanLine);
+
+    const requests = [];
+
+    let request = null;
+    let section = null;
+    let lastEntry = null;
+
+    function finishRequest() {
+        if (request && request.url) {
+            requests.push(request);
+        }
+        request = null;
+        section = null;
+        lastEntry = null;
+    }
+
+    for (const line of lines) {
+
+        if (!line) continue;
+
+        // Start of a new request.
+        if (/Request\s*║/i.test(line)) {
+
+            finishRequest();
+
+            const methodMatch = line.match(
+                /\b(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\b/i
+            );
+
+            request = {
+                method: methodMatch
+                    ? methodMatch[1].toUpperCase()
+                    : "GET",
+                url: "",
+                headers: [],
+                body: {}
+            };
+
+            section = "request";
+            continue;
+        }
+
+        if (!request) continue;
+
+        // Detect Dio sections.
+        if (/^╔\s*Headers/i.test(line)) {
+            section = "headers";
+            lastEntry = null;
+            continue;
+        }
+
+        if (/^╔\s*Body/i.test(line)) {
+            section = "body";
+            lastEntry = null;
+            continue;
+        }
+
+        // End of current request.
+        if (/^╚/.test(line)) {
+            if (section === "body" || section === "headers") {
+                section = null;
+            }
+            continue;
+        }
+
+        // Remove Dio formatting characters.
+        let content = line
+            .replace(/^[║╟╔╠╚]\s*/, "")
+            .trim();
+
+        if (!content) continue;
+
+        // Extract URL.
+        if (section === "request") {
+
+            if (/^https?:\/\//i.test(content)) {
+                request.url = content;
+            }
+
+            continue;
+        }
+
+        // Extract headers.
+        if (section === "headers") {
+
+            const match = content.match(/^([^:]+):\s*(.*)$/);
+
+            if (match) {
+
+                const key = match[1].trim();
+
+                // Ignore Dio configuration properties.
+                const ignored = [
+                    "contentType",
+                    "responseType",
+                    "followRedirects",
+                    "receiveTimeout",
+                    "sendTimeout",
+                    "connectTimeout",
+                    "receiveDataWhenStatusError",
+                    "persistentConnection"
+                ];
+
+                if (ignored.some(
+                    item => item.toLowerCase() === key.toLowerCase()
+                )) {
+                    lastEntry = null;
+                    continue;
+                }
+
+                const entry = {
+                    key,
+                    value: match[2].trim()
+                };
+
+                request.headers.push(entry);
+                lastEntry = entry;
+
+            } else if (lastEntry) {
+
+                // Join multiline token/header values.
+                lastEntry.value += content;
+
+            }
+
+            continue;
+        }
+
+        // Extract request body.
+        if (section === "body") {
+
+            const match = content.match(/^([^:]+):\s*(.*)$/);
+
+            if (match) {
+
+                const key = match[1].trim();
+
+                request.body[key] = match[2].trim();
+                lastEntry = key;
+
+            } else if (lastEntry) {
+
+                request.body[lastEntry] += content;
+
+            }
+
+        }
+
+    }
+
+    finishRequest();
+
+    return requests;
+}
+
+// Convert Dio request into cURL.
+function buildCurl(request) {
+
+    let curl = `curl --location --request ${request.method} \\\n`;
+    curl += `  --url ${shellQuote(request.url)}`;
+
+    request.headers.forEach(header => {
+
+        curl += ` \\\n  --header ${shellQuote(
+            `${header.key}: ${header.value}`
+        )}`;
+
+    });
+
+    if (Object.keys(request.body).length > 0) {
+
+        const jsonBody = JSON.stringify(request.body);
+
+        curl += ` \\\n  --data-raw ${shellQuote(jsonBody)}`;
+
+    }
+
+    return curl;
+}
+
+// Extract explicit cURL commands too.
+function parseExplicitCurl(raw) {
+
+    const lines = raw.split(/\r?\n/).map(cleanLine);
+    const commands = [];
+
+    let current = [];
+
+    for (const line of lines) {
+
+        if (/^\$?\s*curl\b/i.test(line)) {
+
+            if (current.length) {
+                commands.push(current.join("\n"));
+            }
+
+            current = [line.replace(/^\$\s*/, "")];
+
+        } else if (current.length) {
+
+            // Continue shell command while previous line has a backslash.
+            if (/\\\s*$/.test(current[current.length - 1])) {
+                current.push(line);
+            } else {
+                commands.push(current.join("\n"));
+                current = [];
+            }
+
+        }
+
+    }
+
+    if (current.length) {
+        commands.push(current.join("\n"));
+    }
+
+    return commands;
+}
+
+function extractCurl() {
+
+    const raw = document.getElementById("rawInput").value;
+
+    extractedCommands = [];
+
+    // First try explicit cURL extraction.
+    const explicit = parseExplicitCurl(raw);
+
+    if (explicit.length) {
+
+        extractedCommands = explicit;
+
+    } else {
+
+        // Otherwise reconstruct from Dio logs.
+        const requests = parseDioLogs(raw);
+
+        extractedCommands = requests.map(buildCurl);
+
+    }
+
+    renderResults();
+}
+
+function renderResults() {
+
+    const container = document.getElementById("results");
+    const status = document.getElementById("status");
+
+    container.innerHTML = "";
+
+    status.textContent =
+        `${extractedCommands.length} request(s) extracted`;
+
+    if (!extractedCommands.length) {
+
+        container.innerHTML =
+            '<div class="empty">No valid requests found. Check the pasted logs.</div>';
+
+        return;
+    }
+
+    extractedCommands.forEach((command, index) => {
+
+        const div = document.createElement("div");
+        div.className = "result";
+
+        const header = document.createElement("div");
+        header.className = "result-title";
+
+        const title = document.createElement("span");
+        title.textContent = `Request ${index + 1}`;
+
+        const copyButton = document.createElement("button");
+        copyButton.textContent = "Copy";
+
+        copyButton.onclick = () => copyText(command, copyButton);
+
+        const pre = document.createElement("pre");
+        pre.textContent = command;
+
+        header.append(title, copyButton);
+        div.append(header, pre);
+
+        container.appendChild(div);
+
+    });
+
+}
+
+async function copyText(text, button) {
+
+    try {
+
+        await navigator.clipboard.writeText(text);
+
+    } catch (error) {
+
+        const textarea = document.createElement("textarea");
+        textarea.value = text;
+
+        document.body.appendChild(textarea);
+        textarea.select();
+        document.execCommand("copy");
+        textarea.remove();
+
+    }
+
+    if (button) {
+        button.textContent = "Copied!";
+        setTimeout(() => button.textContent = "Copy", 1200);
+    }
+
+}
+
+function copyAll() {
+
+    if (!extractedCommands.length) return;
+
+    copyText(extractedCommands.join("\n\n"));
+
+}
+
+function clearAll() {
+
+    document.getElementById("rawInput").value = "";
+
+    extractedCommands = [];
+
+    document.getElementById("results").innerHTML =
+        '<div class="empty">No requests extracted yet.</div>';
+
+    document.getElementById("status").textContent = "";
+
+}
+
+</script>
+
+</body>
+</html>
+
